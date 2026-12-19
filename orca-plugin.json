@@ -1,0 +1,95 @@
+{
+  "manifestVersion": 2,
+  "id": "tape",
+  "name": "Tape",
+  "version": "0.2.0",
+  "description": "YouTube music in your sidebar, with the music video playing as a glowing little screen, or as live ASCII art. Paste links or whole playlists, keep them as tapes, and control it from the panel, the status bar or the keyboard.",
+  "author": {
+    "name": "ICEQ-JO",
+    "url": "https://github.com/ICEQ-JO"
+  },
+  "repository": "https://github.com/ICEQ-JO/tape-orca",
+  "license": "MIT",
+  "cover": {
+    "path": "assets/cover.png",
+    "alt": "The Tape panel in the Orca sidebar, playing a YouTube playlist with the music video on a small screen"
+  },
+  "execution": "trusted-worker",
+  "main": "worker/main.mjs",
+  "pluginApi": 1,
+  "engines": {
+    "orca": ">=1.4.300"
+  },
+  "contributes": {
+    "panels": [
+      {
+        "id": "tape",
+        "title": "Tape",
+        "icon": "play",
+        "entry": "ui/index.html",
+        "whenHidden": "close"
+      }
+    ],
+    "commands": [
+      {
+        "id": "tape.toggle",
+        "title": "Tape: Play / Pause"
+      },
+      {
+        "id": "tape.next",
+        "title": "Tape: Next track"
+      },
+      {
+        "id": "tape.prev",
+        "title": "Tape: Previous track"
+      },
+      {
+        "id": "tape.stop",
+        "title": "Tape: Stop"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "tape.toggle",
+        "key": "Mod+Alt+Shift+P"
+      },
+      {
+        "command": "tape.next",
+        "key": "Mod+Alt+Shift+N"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "tape",
+        "text": "tape",
+        "icon": "play",
+        "tooltip": "Tape",
+        "alignment": "left",
+        "command": "tape.toggle"
+      }
+    ],
+    "events": [
+      {
+        "on": "agent.status.changed"
+      },
+      {
+        "on": "workspace.changed"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "workspace:write"
+    }
+  ],
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json"
+}

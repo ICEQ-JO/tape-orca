@@ -1,0 +1,411 @@
+// Tape engine: YouTube (and anything yt-dlp/mpv understand) as a little terminal radio.
+//   audio  -> one mpv process (audio only), driven over its JSON IPC socket
+//   video  -> ffmpeg decodes a tiny copy slightly ahead of the music (only while the screen is
+//             visible); frames are held until the audio reaches them, then sent as ASCII/braille
+//   tapes  -> your playlists: imported YouTube playlists (re-syncable) and your own mixes
+// No Orca APIs in here: the host passes post(event, data), store {get,set} and log.
+
+import { spawn } from 'node:child_process'
+import net from 'node:net'
+import os from 'node:os'
+import path from 'node:path'
+import fs from 'node:fs'
+import { frameToAscii, frameToBraille, frameToPixels, SX, SY } from './ascii.mjs'
+
+const FPS = 15
+const isUrl = (u) => typeof u === 'string' && /^https?:\/\/\S+$/i.test(u.trim())
+const uid = () => Math.random().toString(36).slice(2, 10)
+const SINGLES = 'singles'
+
+// Apps started from a desktop launcher often get a short PATH; look where these tools usually live too.
+{
+  const extra = ['/opt/homebrew/bin', '/usr/local/bin', path.join(os.homedir(), '.local/bin')]
+  const parts = (process.env.PATH || '').split(path.delimiter)
+  process.env.PATH = parts.concat(extra.filter((d) => !parts.includes(d))).join(path.delimiter)
+}
+
+// Tape plays through three free tools. If any is missing, tell the user the one line that installs them.
+const TOOLS = ['mpv', 'yt-dlp', 'ffmpeg']
+const hasTool = (bin) => new Promise((resolve) => {
+  const p = spawn(bin, ['--version'], { stdio: 'ignore' })
+  p.on('error', () => resolve(false)); p.on('close', () => resolve(true))
+})
+function installHint(missing) {
+  if (!missing.length) return null
+  const list = missing.join(' ')
+  if (process.platform === 'darwin') return { cmd: `brew install ${list}`, note: 'needs Homebrew (brew.sh)' }
+  if (process.platform === 'win32') return { cmd: list, note: 'Tape has not been tested on Windows yet' }
+  let id = ''
+  try { const r = fs.readFileSync('/etc/os-release', 'utf8'); id = ((r.match(/^ID=(.*)$/m) || [])[1] || '') + ' ' + ((r.match(/^ID_LIKE=(.*)$/m) || [])[1] || '') } catch (e) {}
+  if (/fedora|rhel|centos/.test(id)) return { cmd: `sudo dnf install ${list}`, note: missing.includes('ffmpeg') ? 'full ffmpeg comes from RPM Fusion; ffmpeg-free also works' : null }
+  if (/arch/.test(id)) return { cmd: `sudo pacman -S ${list}`, note: null }
+  if (/debian|ubuntu/.test(id)) return { cmd: `sudo apt install ${list}`, note: missing.includes('yt-dlp') ? "if YouTube links fail, apt's yt-dlp is too old: pipx install yt-dlp" : null }
+  return { cmd: list, note: 'install these with your package manager' }
+}
+
+function run(cmd, args, { timeout = 60000 } = {}) {
+  return new Promise((resolve, reject) => {
+    const p = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'] })
+    let out = '', err = ''
+    const t = setTimeout(() => { p.kill('SIGKILL'); reject(new Error(cmd + ' took too long')) }, timeout)
+    p.stdout.on('data', (d) => (out += d)); p.stderr.on('data', (d) => (err += d))
+    p.on('error', (e) => { clearTimeout(t); reject(new Error(e.code === 'ENOENT' ? cmd + ' is not installed' : e.message)) })
+    p.on('close', (code) => { clearTimeout(t); code === 0 ? resolve(out) : reject(new Error(friendly(err))) })
+  })
+}
+// yt-dlp speaks in stack traces; say what it means
+function friendly(err) {
+  const e = (err || '').trim().split('\n').filter((l) => /ERROR/.test(l)).pop() || (err || '').trim().split('\n').pop() || 'failed'
+  if (/private/i.test(e)) return 'that playlist or video is private. Set it to Unlisted on YouTube and paste it again'
+  if (/does not exist|not found|unavailable/i.test(e)) return 'YouTube says that link is unavailable'
+  if (/sign in|age/i.test(e)) return 'YouTube wants a sign-in for this one (age-restricted or members only)'
+  if (/unsupported url/i.test(e)) return 'that link is not something Tape can play'
+  return e.replace(/^ERROR:\s*(\[[^\]]+\]\s*)?/, '').slice(0, 200)
+}
+const thumbOf = (x) => (x.thumbnails && x.thumbnails.length ? x.thumbnails[x.thumbnails.length - 1].url : x.thumbnail) || null
+const trackFrom = (e) => ({ id: e.id || uid(), url: e.url && isUrl(e.url) ? e.url : e.webpage_url || 'https://www.youtube.com/watch?v=' + e.id, title: e.title || 'untitled', duration: e.duration || null, channel: e.channel || e.uploader || null, thumb: thumbOf(e) })
+
+export function createEngine({ post, store, log = console }) {
+  const S = {
+    tapes: [],                         // [{id, name, kind: 'youtube'|'mix', url?, syncedAt?, tracks: [...]}]
+    queue: [], qi: -1, from: null,     // what is playing and which tape it came from
+    shuffle: false, repeat: false,
+    player: { title: null, channel: null, pos: 0, dur: 0, paused: true, vol: 70, loading: false, error: null },
+    view: { cols: 0, rows: 0, visible: false, color: true, mode: 'video' },
+    busy: null,                        // { what, url } while a link is being fetched
+    missing: [],                       // tools that are not installed
+  }
+  async function checkTools() {
+    const ok = await Promise.all(TOOLS.map(hasTool))
+    S.missing = TOOLS.filter((_, i) => !ok[i])
+    if (S.missing.length) log.warn('missing tools', S.missing.join(', '))
+    pub(); return { missing: S.missing }
+  }
+  checkTools()
+  let posAt = Date.now()
+
+  // ---------------------------------------------------------------- persistence
+  const save = () => store.set('tape.v2', { tapes: S.tapes, vol: S.player.vol, shuffle: S.shuffle, repeat: S.repeat, color: S.view.color, mode: S.view.mode }).catch((e) => log.warn('save failed', e.message))
+  const ensureSingles = () => { if (!S.tapes.find((t) => t.id === SINGLES)) S.tapes.push({ id: SINGLES, name: 'Singles', kind: 'mix', tracks: [] }) }
+  const ready = (async () => {
+    try {
+      const d = await store.get('tape.v2')
+      if (d) { S.tapes = d.tapes || []; S.player.vol = d.vol ?? 70; S.shuffle = !!d.shuffle; S.repeat = !!d.repeat; S.view.color = d.color ?? true; S.view.mode = d.mode || 'video' }
+      else {
+        const old = await store.get('tape.v1')              // carry over the first version's library
+        if (old && old.library) {
+          for (const it of old.library) {
+            if (it.kind === 'playlist') S.tapes.push({ id: it.id, name: it.title, kind: 'youtube', url: it.url, syncedAt: Date.now(), tracks: (it.entries || []).map((e) => ({ ...e, channel: null })) })
+            else { ensureSingles(); S.tapes.find((t) => t.id === SINGLES).tracks.push({ id: it.id, url: it.url, title: it.title, duration: it.duration, channel: it.channel, thumb: it.thumb }) }
+          }
+          S.player.vol = old.vol ?? 70
+          save()
+        }
+      }
+    } catch (e) { log.warn('load failed', e.message) }
+    ensureSingles()
+  })()
+
+  // ---------------------------------------------------------------- state broadcast (coalesced; tracks travel separately)
+  let stateTimer = null
+  const pub = () => { if (!stateTimer) stateTimer = setTimeout(() => { stateTimer = null; post('tape.state', snapshot()) }, 80) }
+  const tapeInfo = (t) => ({ id: t.id, name: t.name, kind: t.kind, url: t.url || null, count: t.tracks.length, duration: t.tracks.reduce((a, x) => a + (x.duration || 0), 0), syncedAt: t.syncedAt || null })
+  const snapshot = () => ({
+    tapes: S.tapes.map(tapeInfo), from: S.from, qi: S.qi, qn: S.queue.length, current: S.queue[S.qi] || null,
+    hasNext: S.qi >= 0 && (S.qi + 1 < S.queue.length || S.repeat), hasPrev: S.qi >= 0,
+    shuffle: S.shuffle, repeat: S.repeat, player: S.player, color: S.view.color, mode: S.view.mode, busy: S.busy,
+    missing: S.missing, install: installHint(S.missing),
+  })
+  const tape = (id) => { const t = S.tapes.find((x) => x.id === id); if (!t) throw new Error('that tape no longer exists'); return t }
+
+  // ---------------------------------------------------------------- mpv
+  let mpv = null, sock = null, buf = '', reqId = 0
+  const pending = new Map()
+  const sockPath = path.join(os.tmpdir(), `tape-mpv-${process.pid}.sock`)
+  function startMpv() {
+    if (mpv && sock) return Promise.resolve()
+    try { fs.unlinkSync(sockPath) } catch (e) {}
+    mpv = spawn('mpv', ['--no-video', '--idle=yes', '--no-terminal', '--force-window=no', '--input-ipc-server=' + sockPath,
+      '--ytdl-format=bestaudio/best', '--cache=yes', '--demuxer-max-bytes=8MiB', '--demuxer-max-back-bytes=2MiB',
+      '--volume=' + S.player.vol, '--audio-display=no', '--osc=no'], { stdio: 'ignore' })
+    mpv.on('exit', () => { mpv = null; sock = null; S.player.paused = true; stopVideo(); pub() })
+    mpv.on('error', (e) => { S.player.error = e.code === 'ENOENT' ? 'mpv is not installed' : e.message; mpv = null; pub() })
+    return new Promise((resolve, reject) => {
+      let tries = 0
+      const go = () => {
+        const c = net.connect(sockPath)
+        c.on('connect', () => { sock = c; wire(c); resolve() })
+        c.on('error', () => { c.destroy(); if (++tries > 60) reject(new Error('mpv did not start')); else setTimeout(go, 100) })
+      }
+      go()
+    })
+  }
+  function wire(c) {
+    c.on('data', (d) => {
+      buf += d
+      let i
+      while ((i = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, i); buf = buf.slice(i + 1)
+        if (!line) continue
+        let m; try { m = JSON.parse(line) } catch (e) { continue }
+        if (m.request_id && pending.has(m.request_id)) { const p = pending.get(m.request_id); pending.delete(m.request_id); m.error === 'success' ? p.resolve(m.data) : p.reject(new Error(m.error)) }
+        else if (m.event) onMpv(m)
+      }
+    })
+    ;['time-pos', 'duration', 'pause', 'media-title', 'volume', 'paused-for-cache'].forEach((n, i) => cmd(['observe_property', i + 1, n]).catch(() => {}))
+    // a loudness meter on the audio path, so the screen can pulse with the music (optional)
+    cmd(['af', 'add', '@lv:lavfi=[astats=metadata=1:reset=1:measure_perchannel=none:measure_overall=RMS_level]']).catch(() => {})
+  }
+  function cmd(c) {
+    if (!sock) return Promise.reject(new Error('player not running'))
+    const id = ++reqId
+    return new Promise((resolve, reject) => { pending.set(id, { resolve, reject }); sock.write(JSON.stringify({ command: c, request_id: id }) + '\n'); setTimeout(() => { if (pending.delete(id)) reject(new Error('player did not answer')) }, 8000) })
+  }
+  let lastPosPub = 0
+  function onMpv(m) {
+    if (m.event === 'property-change') {
+      const v = m.data
+      if (m.name === 'time-pos') { if (v != null) { S.player.pos = v; posAt = Date.now(); if (posAt - lastPosPub > 1000) { lastPosPub = posAt; pub() } } return }
+      if (m.name === 'duration') S.player.dur = v || S.player.dur
+      else if (m.name === 'pause') { S.player.paused = !!v; v ? stopVideo() : restartVideo() }
+      else if (m.name === 'media-title') { if (v && !/^watch\?v=/.test(v)) S.player.title = v }
+      else if (m.name === 'volume') S.player.vol = Math.round(v || 0)
+      else if (m.name === 'paused-for-cache') S.player.loading = !!v
+      pub()
+    } else if (m.event === 'file-loaded') { S.player.loading = false; S.player.error = null; pub(); restartVideo() }
+    else if (m.event === 'end-file') {
+      if (m.reason === 'eof') next(true).catch(() => {})
+      else if (m.reason === 'error') { S.player.error = 'could not play “' + ((S.queue[S.qi] || {}).title || 'this track') + '”, skipping'; S.player.loading = false; pub(); setTimeout(() => next(true).catch(() => {}), 1500) }
+    }
+  }
+  const clock = () => S.player.pos + (S.player.paused || S.player.loading ? 0 : (Date.now() - posAt) / 1000)
+
+  // ---------------------------------------------------------------- tapes
+  async function add({ url, into }) {
+    if (!isUrl(url)) throw new Error('paste a full link that starts with https://')
+    url = url.trim()
+    S.busy = { what: 'reading the link', url }; pub()
+    try {
+      const raw = await run('yt-dlp', ['-J', '--flat-playlist', '--no-warnings', '--', url], { timeout: 120000 })
+      const d = JSON.parse(raw)
+      if (d._type === 'playlist') {
+        const tracks = (d.entries || []).filter((e) => e && (e.url || e.id)).map(trackFrom)
+        const existing = S.tapes.find((t) => t.kind === 'youtube' && t.url === url)
+        if (existing) { existing.tracks = tracks; existing.syncedAt = Date.now(); save(); return { tape: existing.id, message: `“${existing.name}” is already on your shelf, so it was synced: ${tracks.length} tracks` } }
+        const t = { id: uid(), name: d.title || 'YouTube playlist', kind: 'youtube', url, syncedAt: Date.now(), tracks }
+        S.tapes.unshift(t); save()
+        return { tape: t.id, message: `new tape “${t.name}” with ${tracks.length} tracks` }
+      }
+      const target = S.tapes.find((t) => t.id === into && t.kind === 'mix') || S.tapes.find((t) => t.id === SINGLES)
+      const tr = trackFrom(d)
+      if (target.tracks.some((x) => x.url === tr.url)) return { tape: target.id, message: `already in “${target.name}”` }
+      target.tracks.push(tr); save()
+      return { tape: target.id, message: `added “${tr.title}” to “${target.name}”` }
+    } finally { S.busy = null; pub() }
+  }
+  async function sync({ id }) {
+    const t = tape(id)
+    if (t.kind !== 'youtube') throw new Error('only YouTube playlists can be synced')
+    S.busy = { what: 'syncing ' + t.name, url: t.url }; pub()
+    try {
+      const d = JSON.parse(await run('yt-dlp', ['-J', '--flat-playlist', '--no-warnings', '--', t.url], { timeout: 120000 }))
+      const before = t.tracks.length
+      t.tracks = (d.entries || []).filter((e) => e && (e.url || e.id)).map(trackFrom); t.syncedAt = Date.now(); save()
+      const diff = t.tracks.length - before
+      return { message: `synced “${t.name}”: ${t.tracks.length} tracks${diff ? ` (${diff > 0 ? '+' : ''}${diff})` : ', nothing new'}` }
+    } finally { S.busy = null; pub() }
+  }
+  function create({ name }) { const t = { id: uid(), name: String(name || '').trim().slice(0, 60) || 'New mix', kind: 'mix', tracks: [] }; S.tapes.splice(S.tapes.findIndex((x) => x.id === SINGLES), 0, t); save(); pub(); return { tape: t.id, message: `made “${t.name}”. Paste links while it is open to fill it` } }
+  function rename({ id, name }) { const t = tape(id); t.name = String(name || '').trim().slice(0, 60) || t.name; save(); pub(); return { message: 'renamed to “' + t.name + '”' } }
+  function del({ id }) { if (id === SINGLES) throw new Error('Singles is where loose videos live, so it stays'); const t = tape(id); S.tapes = S.tapes.filter((x) => x !== t); if (S.from === id) S.from = null; save(); pub(); return { message: `removed “${t.name}”` } }
+  function tracks({ id }) { const t = tape(id); return { ...tapeInfo(t), tracks: t.tracks.slice(0, 2000) } }
+  function removeTrack({ id, trackId }) { const t = tape(id); if (t.kind !== 'mix') throw new Error('this tape mirrors a YouTube playlist; edit it on YouTube and sync'); t.tracks = t.tracks.filter((x) => x.id !== trackId); save(); pub(); return { message: 'removed' } }
+  function copy({ id, trackId, to }) {
+    const tr = tape(id).tracks.find((x) => x.id === trackId), dst = tape(to)
+    if (!tr) throw new Error('track not found'); if (dst.kind !== 'mix') throw new Error('you can only add tracks to your own mixes')
+    if (dst.tracks.some((x) => x.url === tr.url)) return { message: `already in “${dst.name}”` }
+    dst.tracks.push({ ...tr, id: uid() }); save(); pub(); return { message: `added to “${dst.name}”` }
+  }
+  function moveTape({ id, dir }) { const i = S.tapes.findIndex((x) => x.id === id), j = i + (dir < 0 ? -1 : 1); if (i < 0 || j < 0 || j >= S.tapes.length) return {}; const [x] = S.tapes.splice(i, 1); S.tapes.splice(j, 0, x); save(); pub(); return {} }
+
+  // ---------------------------------------------------------------- playback
+  async function play({ id, index, shuffle }) {
+    const t = tape(id)
+    if (!t.tracks.length) throw new Error(`“${t.name}” is empty`)
+    let q = t.tracks.slice(), start = Math.max(0, Math.min(index || 0, q.length - 1))
+    if (shuffle ?? S.shuffle) {
+      const first = index != null ? q.splice(start, 1)[0] : null      // a track you clicked plays first
+      for (let i = q.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [q[i], q[j]] = [q[j], q[i]] }
+      if (first) q.unshift(first)
+      start = 0
+    }
+    S.queue = q; S.from = t.id
+    await load(start)
+    return {}
+  }
+  async function load(i) {
+    if (i < 0 || i >= S.queue.length) return
+    S.qi = i
+    const t = S.queue[i]
+    Object.assign(S.player, { title: t.title, channel: t.channel || null, pos: 0, dur: t.duration || 0, loading: true, error: null }); posAt = Date.now()
+    stopVideo(); pub()
+    await startMpv()
+    await cmd(['loadfile', t.url, 'replace'])
+    await cmd(['set_property', 'pause', false])
+    showArt(t)
+  }
+  async function next(auto = false) {
+    if (S.qi < 0) return {}
+    let i = S.qi + 1
+    if (i >= S.queue.length) {
+      if (!S.repeat) { if (auto) { S.player.paused = true; stopVideo(); pub() } return { message: auto ? '' : 'end of the tape. Turn on loop to go round again' } }
+      i = 0
+    }
+    await load(i); return {}
+  }
+  async function prev() { if (S.qi < 0) return {}; if (clock() > 4 || S.qi === 0) { await seek({ t: 0 }); return {} } await load(S.qi - 1); return {} }
+  async function toggle() {
+    if (!mpv || S.qi < 0) {
+      if (S.queue.length) { await load(Math.max(0, S.qi)); return {} }
+      const t = S.tapes.find((x) => x.tracks.length); if (t) return play({ id: t.id }); return { message: 'nothing to play yet. Paste a YouTube link first' }
+    }
+    await cmd(['cycle', 'pause']); return {}
+  }
+  async function seek({ t, rel }) {
+    if (!mpv || S.qi < 0) return {}
+    if (rel != null) await cmd(['seek', rel, 'relative']); else await cmd(['seek', Math.max(0, t), 'absolute'])
+    setTimeout(restartVideo, 200)
+    return {}
+  }
+  async function volume({ v }) { S.player.vol = Math.max(0, Math.min(130, Math.round(v))); if (mpv) await cmd(['set_property', 'volume', S.player.vol]).catch(() => {}); save(); pub(); return {} }
+  function opt({ shuffle, repeat, color, mode }) {
+    if (shuffle != null) S.shuffle = !!shuffle; if (repeat != null) S.repeat = !!repeat; if (color != null) S.view.color = !!color
+    if (MODES.includes(mode) && mode !== S.view.mode) {
+      const regrid = (mode === 'video') !== (S.view.mode === 'video')
+      S.view.mode = mode
+      if (regrid) { stopVideo(); art = null; S.view.cols = 0 }                 // the panel re-measures and reports the new grid
+      else if (art) { art.mode = mode; emitStill() }
+    }
+    save(); pub(); return {}
+  }
+  async function stop() { stopVideo(); if (mpv) await cmd(['stop']).catch(() => {}); Object.assign(S.player, { paused: true, title: null, channel: null, pos: 0, dur: 0 }); S.qi = -1; S.queue = []; S.from = null; pub(); return {} }
+
+  // ---------------------------------------------------------------- the picture
+  // ffmpeg decodes from slightly ahead of the music; frames wait in a small queue and go out when
+  // the audio clock reaches them, batched (Orca allows 200 posts per 10 s), so the picture never
+  // runs behind and never needs a restart just because the stream took a second to open.
+  let ff = null, ffBase = 0, ffN = 0, ffAt = 0, lead = 1.5, vq = [], tick = null, art = null, seq = 0
+  const vurls = new Map()
+  const MODES = ['video', 'ascii', 'dots']
+  const grid = () => (S.view.mode === 'video' ? [1, 1] : [SX, SY])           // source pixels per cell
+  const convert = (rgb, cols, rows) => (S.view.mode === 'dots' ? frameToBraille : S.view.mode === 'video' ? frameToPixels : frameToAscii)(rgb, cols, rows)
+  let lvl = -60
+  const meter = () => cmd(['get_property', 'af-metadata/lv']).then((m) => { const v = parseFloat(m && m['lavfi.astats.Overall.RMS_level']); lvl = Number.isFinite(v) ? v : -60 }).catch(() => {})
+  const pack = (f) => ({ chars: f.chars, colors: Buffer.from(f.colors).toString('base64') })
+
+  async function videoUrl(t) {
+    const hit = vurls.get(t.url)
+    if (hit && Date.now() - hit.at < 3600e3) return hit.url
+    const out = await run('yt-dlp', ['-g', '--no-warnings', '-f', 'bv*[height<=360][vcodec!*=av01]/bv*[height<=480]/b[height<=480]/b', '--', t.url], { timeout: 60000 })
+    const url = out.split('\n').find(isUrl)
+    if (!url) throw new Error('no video stream')
+    vurls.set(t.url, { url, at: Date.now() })
+    return url
+  }
+  function stopVideo() { seq++; if (ff) { try { ff.kill('SIGKILL') } catch (e) {} ff = null } vq = []; clearInterval(tick); tick = null }
+
+  async function restartVideo() {
+    const { cols, rows, visible } = S.view
+    const t = S.queue[S.qi]
+    stopVideo()
+    if (!visible || !cols || !rows || !t || S.player.paused || !mpv) return
+    const my = seq
+    let url
+    try { url = await videoUrl(t) } catch (e) { log.warn('video', e.message); return }      // audio-only: the cover stays up
+    if (my !== seq) return
+    log.info('video start', cols, rows, S.view.mode)
+    const [gx, gy] = grid(), start = clock() + lead, W = cols * gx, H = rows * gy, size = W * H * 3
+    const p = spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-threads', '1', '-ss', start.toFixed(2), '-re', '-i', url, '-an', '-sn',
+      '-vf', `fps=${FPS},scale=${W}:${H}:force_original_aspect_ratio=increase:flags=area,crop=${W}:${H}`, '-pix_fmt', 'rgb24', '-f', 'rawvideo', 'pipe:1'], { stdio: ['ignore', 'pipe', 'pipe'] })
+    let errText = ''
+    p.stderr.on('data', (d) => { if (errText.length < 800) errText += d })
+    p.on('error', (e) => log.warn('video', e.code === 'ENOENT' ? 'ffmpeg is not installed' : e.message))
+    p.on('close', (code) => { if (code && ff === p) log.warn('video stopped', code, errText.trim().slice(0, 300)) })
+    ff = p; ffBase = start; ffN = 0; ffAt = Date.now()
+    let acc = Buffer.alloc(0)
+    p.stdout.on('data', (d) => {
+      if (ff !== p) return
+      acc = acc.length ? Buffer.concat([acc, d]) : d
+      while (acc.length >= size) {
+        const frame = Buffer.from(acc.subarray(0, size)); acc = acc.subarray(size)
+        vq.push({ t: ffBase + ffN / FPS, rgb: frame, cols, rows }); ffN++
+        if (vq.length > FPS * 8) vq.shift()
+      }
+    })
+    p.on('exit', () => { if (ff === p) ff = null })
+    tick = setInterval(() => {
+      if (my !== seq) return
+      const now = clock()
+      while (vq.length > 1 && vq[1].t <= now - 0.05) vq.shift()                    // late frames are dropped, never shown
+      const due = []
+      while (vq.length && vq[0].t < now + 0.2) { const f = vq.shift(); if (f.t >= now - 0.15) due.push(f) }
+      meter()
+      if (due.length) {
+        // Orca drops posts over 256 KiB, so big pictures go out in several smaller batches
+        let batch = [], bytes = 0
+        const flush = () => { if (batch.length) post('tape.frames', { cols, rows, mode: S.view.mode, lvl, frames: batch }); batch = []; bytes = 0 }
+        for (const f of due) {
+          const out = { d: Math.max(0, Math.round((f.t - now) * 1000)), ...pack(convert(f.rgb, f.cols, f.rows)) }
+          const n = out.chars.length * 3 + out.colors.length
+          if (bytes + n > 180e3) flush()
+          batch.push(out); bytes += n
+        }
+        flush(); return
+      }
+      // nothing due: if the stream has fallen behind the music for a while, start further ahead
+      const newest = ffBase + ffN / FPS
+      if (Date.now() - ffAt > 4000 && newest < now - 1) { lead = Math.min(6, lead + 1.5); restartVideo() }
+    }, 200)
+  }
+
+  function emitStill() { if (!art || art.mode !== S.view.mode) return; const f = convert(art.rgb, art.cols, art.rows); post('tape.frames', { cols: art.cols, rows: art.rows, mode: art.mode, still: true, frames: [{ d: 0, ...pack(f) }] }) }
+  async function showArt(t) {
+    const { cols, rows } = S.view
+    art = null
+    if (!t || !t.thumb || !cols || !rows) return
+    try {
+      const [gx, gy] = grid(), mode = S.view.mode, W = cols * gx, H = rows * gy
+      const rgb = await new Promise((resolve, reject) => {
+        const p = spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-i', t.thumb, '-frames:v', '1', '-vf', `scale=${W}:${H}:force_original_aspect_ratio=increase:flags=area,crop=${W}:${H}`, '-pix_fmt', 'rgb24', '-f', 'rawvideo', 'pipe:1'], { stdio: ['ignore', 'pipe', 'ignore'] })
+        const chunks = []; p.stdout.on('data', (d) => chunks.push(d)); p.on('error', reject)
+        p.on('close', (c) => (c === 0 ? resolve(Buffer.concat(chunks)) : reject(new Error('cover'))))
+      })
+      if (S.queue[S.qi] !== t) return
+      art = { rgb, cols, rows, mode }
+      if (!ff && S.view.visible) emitStill()
+    } catch (e) { /* no cover, no problem */ }
+  }
+
+  function view({ cols, rows, visible }) {
+    const nc = Math.max(8, Math.min(240, cols | 0)), nr = Math.max(4, Math.min(140, rows | 0))
+    const changed = nc !== S.view.cols || nr !== S.view.rows
+    Object.assign(S.view, { cols: nc, rows: nr, visible: !!visible })
+    if (!S.view.visible) { stopVideo(); return {} }
+    const t = S.queue[S.qi]
+    if (changed && t) showArt(t); else if (art) emitStill()
+    if (changed || !ff) restartVideo()
+    return {}
+  }
+
+  function dispose() { stopVideo(); if (mpv) { try { mpv.kill() } catch (e) {} } try { fs.unlinkSync(sockPath) } catch (e) {} }
+
+  const handlers = {
+    'tape.state': async () => { await ready; return snapshot() },
+    'tape.tracks': tracks, 'tape.add': add, 'tape.sync': sync, 'tape.create': create, 'tape.rename': rename, 'tape.delete': del,
+    'tape.removeTrack': removeTrack, 'tape.copy': copy, 'tape.moveTape': moveTape,
+    'tape.play': play, 'tape.toggle': toggle, 'tape.next': () => next(false), 'tape.prev': prev, 'tape.jump': ({ index }) => load(index).then(() => ({})),
+    'tape.recheck': checkTools,
+    'tape.seek': seek, 'tape.volume': volume, 'tape.opt': opt, 'tape.stop': stop, 'tape.view': view,
+  }
+  return { handlers, dispose, state: S, ready }
+}
