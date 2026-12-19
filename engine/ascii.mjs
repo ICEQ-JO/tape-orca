@@ -108,3 +108,24 @@ export function frameToPixels(rgb, cols, rows) {
   }
   return { chars: '', colors: out }
 }
+
+// Resize an RGB frame by averaging the source pixels under each target pixel (nearest when
+// growing). The video is decoded once at a fixed size; every look is cut from that, so switching
+// between video, ascii and dots never has to restart the decoder.
+export function fit(src, SW, SH, W, H) {
+  if (W === SW && H === SH) return src
+  const out = new Uint8Array(W * H * 3)
+  for (let y = 0; y < H; y++) {
+    const y0 = Math.floor((y * SH) / H), y1 = Math.max(y0 + 1, Math.floor(((y + 1) * SH) / H))
+    for (let x = 0; x < W; x++) {
+      const x0 = Math.floor((x * SW) / W), x1 = Math.max(x0 + 1, Math.floor(((x + 1) * SW) / W))
+      let r = 0, g = 0, b = 0, n = 0
+      for (let yy = y0; yy < y1; yy++) {
+        for (let xx = x0, p = (yy * SW + x0) * 3; xx < x1; xx++, p += 3) { r += src[p]; g += src[p + 1]; b += src[p + 2]; n++ }
+      }
+      const k = (y * W + x) * 3
+      out[k] = r / n; out[k + 1] = g / n; out[k + 2] = b / n
+    }
+  }
+  return out
+}

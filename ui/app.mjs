@@ -216,7 +216,7 @@ function Screen({ color, mode, title }) {
     document.addEventListener('visibilitychange', vis)
     document.fonts.ready.then(measure)
     api.current = {
-      measure: () => { clearTimers(); measure() },
+      measure: () => { clearTimers(); fx.tuneAt = performance.now(); measure() },
       draw: () => draw(performance.now()),
       tune: () => { clearTimers(); last.current = null; fx.tuneAt = performance.now(); kick() },
     }
@@ -355,11 +355,10 @@ function App() {
 
     <section class="box deck">
       <span class="legend">
-        <button class=${s && s.mode === 'video' ? 'on' : ''} onClick=${() => call('tape.opt', { mode: 'video' })} title="the real picture (d to switch)">video</button>
-        <button class=${s && s.mode === 'ascii' ? 'on' : ''} onClick=${() => call('tape.opt', { mode: 'ascii' })} title="letters and edges (d)">ascii</button>
-        <button class=${s && s.mode === 'dots' ? 'on' : ''} onClick=${() => call('tape.opt', { mode: 'dots' })} title="braille dots: 8 pixels per character (d)">dots</button>
-        <span class="sep">·</span>
-        <button class=${s && s.color ? 'on' : ''} onClick=${() => call('tape.opt', { color: !s.color })} title="colour or mono (c)">rgb</button>
+        <span class="seg" role="radiogroup" aria-label="How the video is drawn (d)">
+          ${[['video', 'the real picture'], ['ascii', 'drawn in letters'], ['dots', 'drawn in braille dots']].map(([m, tip]) => html`<button role="radio" aria-checked=${!!s && s.mode === m} class=${s && s.mode === m ? 'on' : ''} onClick=${() => call('tape.opt', { mode: m })} title=${tip + ' · d switches'}>${m}</button>`)}
+        </span>
+        <button class=${'chip' + (s && s.color ? ' on' : '')} aria-pressed=${!!(s && s.color)} onClick=${() => call('tape.opt', { color: !s.color })} title="colour or amber mono (c)">${s && !s.color ? '○ mono' : '● colour'}</button>
       </span>
       <${Screen} color=${s ? s.color : true} mode=${s ? s.mode : 'video'} title=${p && p.title} />
       <div class="np">

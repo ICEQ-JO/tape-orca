@@ -101,6 +101,14 @@ kbd { font: inherit; padding: 0 3px; border: 1px solid var(--line); }
 /* v2: shelf, tapes, messages, help */
 button:disabled { opacity: .35; cursor: default; }
 .legend button { color: var(--dim); padding: 0 2px; } .legend button:hover { color: var(--fg); } .legend button.on { color: var(--acc); }
+/* the look switcher: one segmented control, the chosen look filled in */
+.legend:has(.seg) { display: inline-flex; align-items: center; gap: 6px; top: -0.95em; }
+.seg { display: inline-flex; border: 1px solid var(--line); }
+.seg button { padding: 0 7px; color: var(--dim); line-height: 1.45; }
+.seg button + button { border-left: 1px solid var(--line); }
+.seg button:hover:not(.on) { color: var(--fg); background: color-mix(in srgb, var(--fg) 8%, transparent); }
+.legend .seg button.on { background: var(--acc); color: var(--screen); }
+.legend .chip { padding: 0 4px; }
 .legend .sep, .dimtxt { color: color-mix(in srgb, var(--dim) 70%, transparent); }
 .lgbtn { color: var(--acc) !important; }
 .q { margin-left: 10px; width: 2.2ch; border: 1px solid var(--line); color: var(--dim); } .q:hover, .q[aria-pressed="true"] { color: var(--acc); border-color: var(--acc); }

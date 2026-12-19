@@ -10,7 +10,7 @@ import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
 import fs from 'node:fs'
-import { frameToAscii, frameToBraille, frameToPixels, SX, SY } from './ascii.mjs'
+import { frameToAscii, frameToBraille, frameToPixels, fit, SX, SY } from './ascii.mjs'
 
 const FPS = 15
 const isUrl = (u) => typeof u === 'string' && /^https?:\/\/\S+$/i.test(u.trim())
@@ -172,10 +172,28 @@ export function createEngine({ post, store, log = console }) {
       else if (m.name === 'volume') S.player.vol = Math.round(v || 0)
       else if (m.name === 'paused-for-cache') S.player.loading = !!v
       pub()
-    } else if (m.event === 'file-loaded') { S.player.loading = false; S.player.error = null; pub(); restartVideo() }
-    else if (m.event === 'end-file') {
-      if (m.reason === 'eof') next(true).catch(() => {})
-      else if (m.reason === 'error') { S.player.error = 'could not play “' + ((S.queue[S.qi] || {}).title || 'this track') + '”, skipping'; S.player.loading = false; pub(); setTimeout(() => next(true).catch(() => {}), 1500) }
+    } else if (m.event === 'file-loaded') {
+      S.player.loading = false; S.player.error = null; pub()
+      if (resumeAt > 1) cmd(['seek', resumeAt, 'absolute']).catch(() => {})
+      resumeAt = 0
+      restartVideo()
+    } else if (m.event === 'end-file') {
+      if (m.reason !== 'eof' && m.reason !== 'error') return                   // stop / redirect: we asked for it
+      const cur = S.queue[S.qi], pos = S.player.pos, dur = S.player.dur
+      log.info('track ended', m.reason, m.file_error || '', `${pos.toFixed(1)}/${(dur || 0).toFixed(0)}s`, 'try', tries)
+      // YouTube sometimes refuses a stream link (HTTP 403), at the start or a few seconds in, and
+      // mpv reports that as the end of the file. A track that "ends" well before its length failed:
+      // fetch a fresh link and carry on from the same second. Only skip after that fails twice.
+      const early = m.reason === 'eof' && dur > 20 && pos < dur - 8
+      if (m.reason === 'eof' && !early) { next(true).catch(() => {}); return }
+      if (cur && tries < 2) {
+        tries++
+        S.player.loading = true; S.player.error = null; pub()
+        setTimeout(() => { if (S.queue[S.qi] === cur) load(S.qi, { resume: Math.max(0, pos - 1) }).catch(() => {}) }, 700)
+        return
+      }
+      S.player.error = 'YouTube would not play “' + ((cur || {}).title || 'this track') + '”, skipping'; S.player.loading = false; pub()
+      setTimeout(() => { if (S.queue[S.qi] === cur) next(true).catch(() => {}) }, 1500)
     }
   }
   const clock = () => S.player.pos + (S.player.paused || S.player.loading ? 0 : (Date.now() - posAt) / 1000)
@@ -243,16 +261,19 @@ export function createEngine({ post, store, log = console }) {
     await load(start)
     return {}
   }
-  async function load(i) {
+  let tries = 0, resumeAt = 0                   // stream retries for the current track; where to pick up after one
+  async function load(i, { resume } = {}) {
     if (i < 0 || i >= S.queue.length) return
+    if (resume == null) tries = 0
+    resumeAt = resume || 0
     S.qi = i
     const t = S.queue[i]
-    Object.assign(S.player, { title: t.title, channel: t.channel || null, pos: 0, dur: t.duration || 0, loading: true, error: null }); posAt = Date.now()
+    Object.assign(S.player, { title: t.title, channel: t.channel || null, pos: resumeAt, dur: t.duration || 0, loading: true, error: null }); posAt = Date.now()
     stopVideo(); pub()
     await startMpv()
     await cmd(['loadfile', t.url, 'replace'])
     await cmd(['set_property', 'pause', false])
-    showArt(t)
+    if (resume == null) showArt(t)
   }
   async function next(auto = false) {
     if (S.qi < 0) return {}
@@ -280,12 +301,7 @@ export function createEngine({ post, store, log = console }) {
   async function volume({ v }) { S.player.vol = Math.max(0, Math.min(130, Math.round(v))); if (mpv) await cmd(['set_property', 'volume', S.player.vol]).catch(() => {}); save(); pub(); return {} }
   function opt({ shuffle, repeat, color, mode }) {
     if (shuffle != null) S.shuffle = !!shuffle; if (repeat != null) S.repeat = !!repeat; if (color != null) S.view.color = !!color
-    if (MODES.includes(mode) && mode !== S.view.mode) {
-      const regrid = (mode === 'video') !== (S.view.mode === 'video')
-      S.view.mode = mode
-      if (regrid) { stopVideo(); art = null; S.view.cols = 0 }                 // the panel re-measures and reports the new grid
-      else if (art) { art.mode = mode; emitStill() }
-    }
+    if (MODES.includes(mode) && mode !== S.view.mode) S.view.mode = mode       // the panel re-measures and reports; frames follow at once
     save(); pub(); return {}
   }
   async function stop() { stopVideo(); if (mpv) await cmd(['stop']).catch(() => {}); Object.assign(S.player, { paused: true, title: null, channel: null, pos: 0, dur: 0 }); S.qi = -1; S.queue = []; S.from = null; pub(); return {} }
@@ -294,14 +310,20 @@ export function createEngine({ post, store, log = console }) {
   // ffmpeg decodes from slightly ahead of the music; frames wait in a small queue and go out when
   // the audio clock reaches them, batched (Orca allows 200 posts per 10 s), so the picture never
   // runs behind and never needs a restart just because the stream took a second to open.
-  let ff = null, ffBase = 0, ffN = 0, ffAt = 0, lead = 1.5, vq = [], tick = null, art = null, seq = 0
+  let ff = null, ffBase = 0, ffN = 0, ffAt = 0, lead = 1.5, vq = [], tick = null, art = null, shown = null, seq = 0, starting = false
+  const MW = 256, MH = 144                                                     // what ffmpeg decodes; every look is cut from this
   const vurls = new Map()
   const MODES = ['video', 'ascii', 'dots']
   const grid = () => (S.view.mode === 'video' ? [1, 1] : [SX, SY])           // source pixels per cell
-  const convert = (rgb, cols, rows) => (S.view.mode === 'dots' ? frameToBraille : S.view.mode === 'video' ? frameToPixels : frameToAscii)(rgb, cols, rows)
+  function convert(rgb) {
+    const { cols, rows, mode } = S.view, [gx, gy] = grid()
+    const px = fit(rgb, MW, MH, cols * gx, rows * gy)
+    return (mode === 'dots' ? frameToBraille : mode === 'video' ? frameToPixels : frameToAscii)(px, cols, rows)
+  }
   let lvl = -60
   const meter = () => cmd(['get_property', 'af-metadata/lv']).then((m) => { const v = parseFloat(m && m['lavfi.astats.Overall.RMS_level']); lvl = Number.isFinite(v) ? v : -60 }).catch(() => {})
   const pack = (f) => ({ chars: f.chars, colors: Buffer.from(f.colors).toString('base64') })
+  const scaleTo = `scale=${MW}:${MH}:force_original_aspect_ratio=increase:flags=area,crop=${MW}:${MH}`
 
   async function videoUrl(t) {
     const hit = vurls.get(t.url)
@@ -312,25 +334,27 @@ export function createEngine({ post, store, log = console }) {
     vurls.set(t.url, { url, at: Date.now() })
     return url
   }
-  function stopVideo() { seq++; if (ff) { try { ff.kill('SIGKILL') } catch (e) {} ff = null } vq = []; clearInterval(tick); tick = null }
+  function stopVideo() { seq++; starting = false; if (ff) { try { ff.kill('SIGKILL') } catch (e) {} ff = null } vq = []; clearInterval(tick); tick = null }
 
   async function restartVideo() {
-    const { cols, rows, visible } = S.view
     const t = S.queue[S.qi]
     stopVideo()
-    if (!visible || !cols || !rows || !t || S.player.paused || !mpv) return
+    if (!S.view.visible || !t || S.player.paused || !mpv) return
     const my = seq
     let url
+    starting = true
     try { url = await videoUrl(t) } catch (e) { log.warn('video', e.message); return }      // audio-only: the cover stays up
+    finally { if (my === seq) starting = false }
     if (my !== seq) return
-    log.info('video start', cols, rows, S.view.mode)
-    const [gx, gy] = grid(), start = clock() + lead, W = cols * gx, H = rows * gy, size = W * H * 3
+    const start = clock() + lead, size = MW * MH * 3
     const p = spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-threads', '1', '-ss', start.toFixed(2), '-re', '-i', url, '-an', '-sn',
-      '-vf', `fps=${FPS},scale=${W}:${H}:force_original_aspect_ratio=increase:flags=area,crop=${W}:${H}`, '-pix_fmt', 'rgb24', '-f', 'rawvideo', 'pipe:1'], { stdio: ['ignore', 'pipe', 'pipe'] })
+      '-vf', `fps=${FPS},${scaleTo}`, '-pix_fmt', 'rgb24', '-f', 'rawvideo', 'pipe:1'], { stdio: ['ignore', 'pipe', 'pipe'] })
     let errText = ''
     p.stderr.on('data', (d) => { if (errText.length < 800) errText += d })
     p.on('error', (e) => log.warn('video', e.code === 'ENOENT' ? 'ffmpeg is not installed' : e.message))
-    p.on('close', (code) => { if (code && ff === p) log.warn('video stopped', code, errText.trim().slice(0, 300)) })
+    p.on('close', (code) => {
+      if (code && ff === p) { log.warn('video stopped', code, errText.trim().slice(0, 300)); vurls.delete(t.url) }   // a refused link: fetch a fresh one next time
+    })
     ff = p; ffBase = start; ffN = 0; ffAt = Date.now()
     let acc = Buffer.alloc(0)
     p.stdout.on('data', (d) => {
@@ -338,24 +362,26 @@ export function createEngine({ post, store, log = console }) {
       acc = acc.length ? Buffer.concat([acc, d]) : d
       while (acc.length >= size) {
         const frame = Buffer.from(acc.subarray(0, size)); acc = acc.subarray(size)
-        vq.push({ t: ffBase + ffN / FPS, rgb: frame, cols, rows }); ffN++
+        vq.push({ t: ffBase + ffN / FPS, rgb: frame }); ffN++
         if (vq.length > FPS * 8) vq.shift()
       }
     })
     p.on('exit', () => { if (ff === p) ff = null })
     tick = setInterval(() => {
       if (my !== seq) return
-      const now = clock()
+      const now = clock(), { cols, rows, mode } = S.view
       while (vq.length > 1 && vq[1].t <= now - 0.05) vq.shift()                    // late frames are dropped, never shown
       const due = []
       while (vq.length && vq[0].t < now + 0.2) { const f = vq.shift(); if (f.t >= now - 0.15) due.push(f) }
       meter()
       if (due.length) {
+        if (!cols || !rows) return
         // Orca drops posts over 256 KiB, so big pictures go out in several smaller batches
         let batch = [], bytes = 0
-        const flush = () => { if (batch.length) post('tape.frames', { cols, rows, mode: S.view.mode, lvl, frames: batch }); batch = []; bytes = 0 }
+        const flush = () => { if (batch.length) post('tape.frames', { cols, rows, mode, lvl, frames: batch }); batch = []; bytes = 0 }
+        shown = { t: S.queue[S.qi], rgb: due[due.length - 1].rgb }                 // so a paused screen can be redrawn in another look
         for (const f of due) {
-          const out = { d: Math.max(0, Math.round((f.t - now) * 1000)), ...pack(convert(f.rgb, f.cols, f.rows)) }
+          const out = { d: Math.max(0, Math.round((f.t - now) * 1000)), ...pack(convert(f.rgb)) }
           const n = out.chars.length * 3 + out.colors.length
           if (bytes + n > 180e3) flush()
           batch.push(out); bytes += n
@@ -368,21 +394,26 @@ export function createEngine({ post, store, log = console }) {
     }, 200)
   }
 
-  function emitStill() { if (!art || art.mode !== S.view.mode) return; const f = convert(art.rgb, art.cols, art.rows); post('tape.frames', { cols: art.cols, rows: art.rows, mode: art.mode, still: true, frames: [{ d: 0, ...pack(f) }] }) }
+  // when no video is running: the last frame shown (paused), else the cover, decoded once per track
+  // and redrawn in whatever look and size the panel has now
+  function emitStill() {
+    const { cols, rows, mode, visible } = S.view, cur = S.queue[S.qi]
+    const src = shown && shown.t === cur ? shown.rgb : art && art.t === cur ? art.rgb : null
+    if (!src || !cols || !rows || !visible) return
+    post('tape.frames', { cols, rows, mode, still: true, frames: [{ d: 0, ...pack(convert(src)) }] })
+  }
   async function showArt(t) {
-    const { cols, rows } = S.view
     art = null
-    if (!t || !t.thumb || !cols || !rows) return
+    if (!t || !t.thumb) return
     try {
-      const [gx, gy] = grid(), mode = S.view.mode, W = cols * gx, H = rows * gy
       const rgb = await new Promise((resolve, reject) => {
-        const p = spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-i', t.thumb, '-frames:v', '1', '-vf', `scale=${W}:${H}:force_original_aspect_ratio=increase:flags=area,crop=${W}:${H}`, '-pix_fmt', 'rgb24', '-f', 'rawvideo', 'pipe:1'], { stdio: ['ignore', 'pipe', 'ignore'] })
+        const p = spawn('ffmpeg', ['-hide_banner', '-loglevel', 'error', '-i', t.thumb, '-frames:v', '1', '-vf', scaleTo, '-pix_fmt', 'rgb24', '-f', 'rawvideo', 'pipe:1'], { stdio: ['ignore', 'pipe', 'ignore'] })
         const chunks = []; p.stdout.on('data', (d) => chunks.push(d)); p.on('error', reject)
         p.on('close', (c) => (c === 0 ? resolve(Buffer.concat(chunks)) : reject(new Error('cover'))))
       })
-      if (S.queue[S.qi] !== t) return
-      art = { rgb, cols, rows, mode }
-      if (!ff && S.view.visible) emitStill()
+      if (S.queue[S.qi] !== t || rgb.length !== MW * MH * 3) return
+      art = { t, rgb }
+      if (!ff) emitStill()
     } catch (e) { /* no cover, no problem */ }
   }
 
@@ -391,9 +422,7 @@ export function createEngine({ post, store, log = console }) {
     const changed = nc !== S.view.cols || nr !== S.view.rows
     Object.assign(S.view, { cols: nc, rows: nr, visible: !!visible })
     if (!S.view.visible) { stopVideo(); return {} }
-    const t = S.queue[S.qi]
-    if (changed && t) showArt(t); else if (art) emitStill()
-    if (changed || !ff) restartVideo()
+    if (!ff) { emitStill(); if (!starting) restartVideo() }                       // something to look at straight away
     return {}
   }
 

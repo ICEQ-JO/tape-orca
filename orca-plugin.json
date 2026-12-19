@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "tape",
   "name": "Tape",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "YouTube music in your sidebar, with the music video playing as a glowing little screen, or as live ASCII art. Paste links or whole playlists, keep them as tapes, and control it from the panel, the status bar or the keyboard.",
   "author": {
     "name": "ICEQ-JO",
