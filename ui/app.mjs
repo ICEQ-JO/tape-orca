@@ -353,6 +353,16 @@ function App() {
       <button onClick=${() => call('tape.recheck')}>[ check again ]</button>
     </section>` : null}
 
+    ${s && ((s.botHit && s.browsers && s.browsers.length) || s.login) ? html`<section class="box needs login">
+      <span class="legend">${s.login ? 'browser login' : 'YouTube is blocking this computer'}</span>
+      ${s.login
+        ? html`<p>Tape is using your <b>${s.login}</b> YouTube login to get past the bot check. Songs are fetched as you, nothing is stored by Tape.</p>
+               ${s.keyring && html`<p><b>One more step:</b> ${s.login} keeps its login locked in the desktop keyring, and yt-dlp needs one small package to open it. Run this in a terminal, then press play:</p><pre class="cmd">${s.keyring.cmd}</pre>`}
+               <button onClick=${() => call('tape.login', { browser: '' })}>[ turn off ]</button>`
+        : html`<p>YouTube says this computer looks like a bot. Tape can borrow the YouTube login from a browser you are already signed in to. It is off until you pick one, and only yt-dlp reads it, on this machine.</p>
+               <div class="seg">${s.browsers.map((b) => html`<button onClick=${() => call('tape.login', { browser: b })}>${b}</button>`)}</div>`}
+    </section>` : null}
+
     <section class="box deck">
       <span class="legend">
         <span class="seg" role="radiogroup" aria-label="How the video is drawn (d)">

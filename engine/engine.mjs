@@ -43,6 +43,23 @@ function installHint(missing) {
   return { cmd: list, note: 'install these with your package manager' }
 }
 
+// Chromium-family browsers keep cookies encrypted with the desktop keyring; on Linux yt-dlp needs
+// Python's secretstorage module to read them. Firefox does not need it.
+function keyringHint(browser) {
+  if (process.platform !== 'linux' || !browser || browser === 'firefox') return Promise.resolve(null)
+  return new Promise((resolve) => {
+    const p = spawn('python3', ['-c', 'import secretstorage'], { stdio: 'ignore' })
+    p.on('error', () => resolve(null))
+    p.on('close', (code) => {
+      if (code === 0) return resolve(null)
+      let id = ''
+      try { const r = fs.readFileSync('/etc/os-release', 'utf8'); id = ((r.match(/^ID=(.*)$/m) || [])[1] || '') + ' ' + ((r.match(/^ID_LIKE=(.*)$/m) || [])[1] || '') } catch (e) {}
+      const cmd = /fedora|rhel|centos/.test(id) ? 'sudo dnf install python3-secretstorage' : /arch/.test(id) ? 'sudo pacman -S python-secretstorage' : /debian|ubuntu/.test(id) ? 'sudo apt install python3-secretstorage' : 'python3 -m pip install --user secretstorage'
+      resolve({ cmd })
+    })
+  })
+}
+
 function run(cmd, args, { timeout = 60000 } = {}) {
   return new Promise((resolve, reject) => {
     const p = spawn(cmd, args, { stdio: ['ignore', 'pipe', 'pipe'] })
@@ -57,6 +74,7 @@ function run(cmd, args, { timeout = 60000 } = {}) {
 const lastError = (err) => (err || '').trim().split('\n').filter((l) => /ERROR/.test(l)).pop() || (err || '').trim().split('\n').pop() || 'failed'
 function kindOf(err) {
   const e = lastError(err)
+  if (/cookies?|keyring|keychain|secretstorage|could not find .* browser|profile/i.test(e) && /cookie|browser|keyring/i.test(e)) return 'cookies'
   if (/not a bot/i.test(e)) return 'bot'
   if (/private/i.test(e)) return 'private'
   if (/does not exist|not found|unavailable/i.test(e)) return 'gone'
@@ -68,6 +86,7 @@ function friendly(err) {
   const e = lastError(err)
   const kind = kindOf(err)
   if (kind === 'bot') return 'YouTube is asking this computer to prove it is not a bot, so it will not give Tape this song right now'
+  if (kind === 'cookies') return 'Tape could not read the browser login (' + e.replace(/^ERROR:\s*/, '').slice(0, 120) + '). Pick another browser in the sign-in box, or turn it off'
   if (kind === 'private') return 'that playlist or video is private. Set it to Unlisted on YouTube and paste it again'
   if (kind === 'gone') return 'YouTube says that link is unavailable'
   if (kind === 'signin') return 'YouTube wants a sign-in for this one (age-restricted or members only)'
@@ -76,6 +95,17 @@ function friendly(err) {
 }
 const thumbOf = (x) => (x.thumbnails && x.thumbnails.length ? x.thumbnails[x.thumbnails.length - 1].url : x.thumbnail) || null
 const trackFrom = (e) => ({ id: e.id || uid(), url: e.url && isUrl(e.url) ? e.url : e.webpage_url || 'https://www.youtube.com/watch?v=' + e.id, title: e.title || 'untitled', duration: e.duration || null, channel: e.channel || e.uploader || null, thumb: thumbOf(e) })
+
+// browsers yt-dlp can borrow a YouTube login from, and where each keeps its profile
+const BROWSERS = {
+  chrome: ['.config/google-chrome', 'Library/Application Support/Google/Chrome'],
+  chromium: ['.config/chromium', 'snap/chromium/common/chromium'],
+  brave: ['.config/BraveSoftware/Brave-Browser', 'Library/Application Support/BraveSoftware/Brave-Browser'],
+  edge: ['.config/microsoft-edge', 'Library/Application Support/Microsoft Edge'],
+  vivaldi: ['.config/vivaldi'],
+  firefox: ['.mozilla/firefox', 'snap/firefox/common/.mozilla/firefox', '.var/app/org.mozilla.firefox/.mozilla/firefox', 'Library/Application Support/Firefox'],
+}
+const browsersHere = () => Object.keys(BROWSERS).filter((b) => BROWSERS[b].some((d) => fs.existsSync(path.join(os.homedir(), d))))
 
 export function createEngine({ post, store, log = console }) {
   const S = {
@@ -86,6 +116,9 @@ export function createEngine({ post, store, log = console }) {
     view: { cols: 0, rows: 0, visible: false, color: true, mode: 'video' },
     busy: null,                        // { what, url } while a link is being fetched
     missing: [],                       // tools that are not installed
+    keyring: null,                     // { cmd } when the chosen browser's cookies cannot be decrypted yet
+    login: '',                         // browser whose YouTube login yt-dlp may use ('' = off, the default)
+    botHit: false,                     // YouTube refused a song as a bot check since the last one that played
   }
   let jsArgs = []
   const probe = (async () => {
@@ -104,12 +137,12 @@ export function createEngine({ post, store, log = console }) {
   let posAt = Date.now()
 
   // ---------------------------------------------------------------- persistence
-  const save = () => store.set('tape.v2', { tapes: S.tapes, vol: S.player.vol, shuffle: S.shuffle, repeat: S.repeat, color: S.view.color, mode: S.view.mode }).catch((e) => log.warn('save failed', e.message))
+  const save = () => store.set('tape.v2', { tapes: S.tapes, vol: S.player.vol, shuffle: S.shuffle, repeat: S.repeat, color: S.view.color, mode: S.view.mode, login: S.login }).catch((e) => log.warn('save failed', e.message))
   const ensureSingles = () => { if (!S.tapes.find((t) => t.id === SINGLES)) S.tapes.push({ id: SINGLES, name: 'Singles', kind: 'mix', tracks: [] }) }
   const ready = (async () => {
     try {
       const d = await store.get('tape.v2')
-      if (d) { S.tapes = d.tapes || []; S.player.vol = d.vol ?? 70; S.shuffle = !!d.shuffle; S.repeat = !!d.repeat; S.view.color = d.color ?? true; S.view.mode = d.mode || 'video' }
+      if (d) { S.tapes = d.tapes || []; S.player.vol = d.vol ?? 70; S.shuffle = !!d.shuffle; S.repeat = !!d.repeat; S.view.color = d.color ?? true; S.view.mode = d.mode || 'video'; S.login = BROWSERS[d.login] ? d.login : '' }
       else {
         const old = await store.get('tape.v1')              // carry over the first version's library
         if (old && old.library) {
@@ -123,6 +156,7 @@ export function createEngine({ post, store, log = console }) {
       }
     } catch (e) { log.warn('load failed', e.message) }
     ensureSingles()
+    S.keyring = await keyringHint(S.login)
   })()
 
   // ---------------------------------------------------------------- state broadcast (coalesced; tracks travel separately)
@@ -134,6 +168,7 @@ export function createEngine({ post, store, log = console }) {
     hasNext: S.qi >= 0 && (S.qi + 1 < S.queue.length || S.repeat), hasPrev: S.qi >= 0,
     shuffle: S.shuffle, repeat: S.repeat, player: S.player, color: S.view.color, mode: S.view.mode, busy: S.busy,
     missing: S.missing, install: installHint(S.missing),
+    login: S.login, keyring: S.keyring, browsers: browsersHere(), botHit: S.botHit,
   })
   const tape = (id) => { const t = S.tapes.find((x) => x.id === id); if (!t) throw new Error('that tape no longer exists'); return t }
 
@@ -191,7 +226,7 @@ export function createEngine({ post, store, log = console }) {
       else if (m.name === 'paused-for-cache') S.player.loading = !!v
       pub()
     } else if (m.event === 'file-loaded') {
-      S.player.loading = false; S.player.error = null; loaded = true; fails = 0; pub()
+      S.player.loading = false; S.player.error = null; S.botHit = false; loaded = true; fails = 0; pub()
       if (resumeAt > 1) cmd(['seek', resumeAt, 'absolute']).catch(() => {})
       resumeAt = 0
       restartVideo()
@@ -222,7 +257,7 @@ export function createEngine({ post, store, log = console }) {
     url = url.trim()
     S.busy = { what: 'reading the link', url }; pub()
     try {
-      const raw = await run('yt-dlp', ['-J', '--flat-playlist', '--no-warnings', '--', url], { timeout: 120000 })
+      const raw = await run('yt-dlp', ['-J', '--flat-playlist', '--no-warnings', ...cookieArgs(), '--', url], { timeout: 120000 })
       const d = JSON.parse(raw)
       if (d._type === 'playlist') {
         const tracks = (d.entries || []).filter((e) => e && (e.url || e.id)).map(trackFrom)
@@ -244,7 +279,7 @@ export function createEngine({ post, store, log = console }) {
     if (t.kind !== 'youtube') throw new Error('only YouTube playlists can be synced')
     S.busy = { what: 'syncing ' + t.name, url: t.url }; pub()
     try {
-      const d = JSON.parse(await run('yt-dlp', ['-J', '--flat-playlist', '--no-warnings', '--', t.url], { timeout: 120000 }))
+      const d = JSON.parse(await run('yt-dlp', ['-J', '--flat-playlist', '--no-warnings', ...cookieArgs(), '--', t.url], { timeout: 120000 }))
       const before = t.tracks.length
       t.tracks = (d.entries || []).filter((e) => e && (e.url || e.id)).map(trackFrom); t.syncedAt = Date.now(); save()
       const diff = t.tracks.length - before
@@ -311,6 +346,7 @@ export function createEngine({ post, store, log = console }) {
     fails++
     S.player.loading = false
     const bot = e.kind === 'bot', limit = bot ? 2 : 3
+    if (bot) S.botHit = true
     log.info('could not start', e.kind || 'other', e.message, 'fails', fails)
     if (fails >= limit) {
       S.player.paused = true
@@ -359,6 +395,15 @@ export function createEngine({ post, store, log = console }) {
   let ff = null, ffBase = 0, ffN = 0, ffAt = 0, lead = 1.5, vq = [], tick = null, art = null, shown = null, seq = 0, starting = false, warned = null
   const MW = 256, MH = 144                                                     // what ffmpeg decodes; every look is cut from this
   const streams = new Map()
+  const cookieArgs = () => (S.login ? ['--cookies-from-browser', S.login] : [])
+  async function setLogin({ browser }) {
+    const b = BROWSERS[browser] ? browser : ''
+    if (b === S.login && !browser) return {}
+    S.login = b; streams.clear(); fails = 0; S.player.error = null; S.botHit = false
+    S.keyring = await keyringHint(b)
+    log.info('browser login', b || 'off', S.keyring ? '(needs secretstorage)' : ''); save(); pub()
+    return { message: b ? 'Tape will use your ' + b + ' login for YouTube. Press play' : 'browser login is off' }
+  }
   const MODES = ['video', 'ascii', 'dots']
   const grid = () => (S.view.mode === 'video' ? [1, 1] : [SX, SY])           // source pixels per cell
   function convert(rgb) {
@@ -382,7 +427,7 @@ export function createEngine({ post, store, log = console }) {
     if (inflight.has(t.url)) return inflight.get(t.url)
     const job = (async () => {
       await probe
-      const out = await run('yt-dlp', ['-g', '--no-warnings', '--no-playlist', ...jsArgs, '-f', 'bestaudio/best,' + VIDEO_SEL, '--', t.url], { timeout: 60000 })
+      const out = await run('yt-dlp', ['-g', '--no-warnings', '--no-playlist', ...jsArgs, ...cookieArgs(), '-f', 'bestaudio/best,' + VIDEO_SEL, '--', t.url], { timeout: 60000 })
       const urls = out.split('\n').map((x) => x.trim()).filter(isUrl)
       if (!urls.length) throw Object.assign(new Error('no stream found for that link'), { kind: 'other' })
       const r = { audio: urls[0], video: urls[1] || null, at: Date.now() }
@@ -492,7 +537,7 @@ export function createEngine({ post, store, log = console }) {
     'tape.tracks': tracks, 'tape.add': add, 'tape.sync': sync, 'tape.create': create, 'tape.rename': rename, 'tape.delete': del,
     'tape.removeTrack': removeTrack, 'tape.copy': copy, 'tape.moveTape': moveTape,
     'tape.play': play, 'tape.toggle': toggle, 'tape.next': () => next(false), 'tape.prev': prev, 'tape.jump': ({ index }) => load(index).then(() => ({})),
-    'tape.recheck': checkTools,
+    'tape.recheck': checkTools, 'tape.login': setLogin,
     'tape.seek': seek, 'tape.volume': volume, 'tape.opt': opt, 'tape.stop': stop, 'tape.view': view,
   }
   return { handlers, dispose, state: S, ready }

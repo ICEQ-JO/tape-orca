@@ -67,6 +67,10 @@ playlist.
 Anywhere in Orca: `Ctrl+Alt+Shift+P` plays or pauses and `Ctrl+Alt+Shift+N` skips
 (`Cmd` instead of `Ctrl` on macOS).
 
+## If YouTube says "not a bot"
+
+YouTube sometimes refuses yt-dlp on a connection it does not trust. Tape tells you, stops instead of skipping through your tape, and offers a **browser login** box. It is off until you pick a browser you are already signed in to; yt-dlp then reads that browser's YouTube cookies on your machine. Tape never stores or sends them. On Linux, Chrome-family browsers also need `python3-secretstorage` (Tape shows the command). Firefox does not.
+
 ## Cost
 
 Audio is one `mpv` process (about 70 MB). The video only runs while the panel is visible: one
