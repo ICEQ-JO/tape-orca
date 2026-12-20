@@ -50,15 +50,27 @@ function run(cmd, args, { timeout = 60000 } = {}) {
     const t = setTimeout(() => { p.kill('SIGKILL'); reject(new Error(cmd + ' took too long')) }, timeout)
     p.stdout.on('data', (d) => (out += d)); p.stderr.on('data', (d) => (err += d))
     p.on('error', (e) => { clearTimeout(t); reject(new Error(e.code === 'ENOENT' ? cmd + ' is not installed' : e.message)) })
-    p.on('close', (code) => { clearTimeout(t); code === 0 ? resolve(out) : reject(new Error(friendly(err))) })
+    p.on('close', (code) => { clearTimeout(t); if (code === 0) return resolve(out); const e = new Error(friendly(err)); e.kind = kindOf(err); reject(e) })
   })
 }
 // yt-dlp speaks in stack traces; say what it means
+const lastError = (err) => (err || '').trim().split('\n').filter((l) => /ERROR/.test(l)).pop() || (err || '').trim().split('\n').pop() || 'failed'
+function kindOf(err) {
+  const e = lastError(err)
+  if (/not a bot/i.test(e)) return 'bot'
+  if (/private/i.test(e)) return 'private'
+  if (/does not exist|not found|unavailable/i.test(e)) return 'gone'
+  if (/sign in|confirm your age|age-restricted|members/i.test(e)) return 'signin'
+  if (/unsupported url/i.test(e)) return 'unsupported'
+  return 'other'
+}
 function friendly(err) {
-  const e = (err || '').trim().split('\n').filter((l) => /ERROR/.test(l)).pop() || (err || '').trim().split('\n').pop() || 'failed'
-  if (/private/i.test(e)) return 'that playlist or video is private. Set it to Unlisted on YouTube and paste it again'
-  if (/does not exist|not found|unavailable/i.test(e)) return 'YouTube says that link is unavailable'
-  if (/sign in|age/i.test(e)) return 'YouTube wants a sign-in for this one (age-restricted or members only)'
+  const e = lastError(err)
+  const kind = kindOf(err)
+  if (kind === 'bot') return 'YouTube is asking this computer to prove it is not a bot, so it will not give Tape this song right now'
+  if (kind === 'private') return 'that playlist or video is private. Set it to Unlisted on YouTube and paste it again'
+  if (kind === 'gone') return 'YouTube says that link is unavailable'
+  if (kind === 'signin') return 'YouTube wants a sign-in for this one (age-restricted or members only)'
   if (/unsupported url/i.test(e)) return 'that link is not something Tape can play'
   return e.replace(/^ERROR:\s*(\[[^\]]+\]\s*)?/, '').slice(0, 200)
 }
@@ -75,6 +87,13 @@ export function createEngine({ post, store, log = console }) {
     busy: null,                        // { what, url } while a link is being fetched
     missing: [],                       // tools that are not installed
   }
+  let jsArgs = []
+  const probe = (async () => {
+    try {
+      const help = await run('yt-dlp', ['--help'], { timeout: 15000 })
+      if (/--js-runtimes/.test(help) && (await hasTool('node'))) jsArgs = ['--js-runtimes', 'node']
+    } catch (e) { /* yt-dlp missing: checkTools says so */ }
+  })()
   async function checkTools() {
     const ok = await Promise.all(TOOLS.map(hasTool))
     S.missing = TOOLS.filter((_, i) => !ok[i])
@@ -126,7 +145,7 @@ export function createEngine({ post, store, log = console }) {
     if (mpv && sock) return Promise.resolve()
     try { fs.unlinkSync(sockPath) } catch (e) {}
     mpv = spawn('mpv', ['--no-video', '--idle=yes', '--no-terminal', '--force-window=no', '--input-ipc-server=' + sockPath,
-      '--ytdl-format=bestaudio/best', '--cache=yes', '--demuxer-max-bytes=8MiB', '--demuxer-max-back-bytes=2MiB',
+      '--ytdl=no', '--cache=yes', '--demuxer-max-bytes=8MiB', '--demuxer-max-back-bytes=2MiB',
       '--volume=' + S.player.vol, '--audio-display=no', '--osc=no'], { stdio: 'ignore' })
     mpv.on('exit', () => { mpv = null; sock = null; S.player.paused = true; stopVideo(); pub() })
     mpv.on('error', (e) => { S.player.error = e.code === 'ENOENT' ? 'mpv is not installed' : e.message; mpv = null; pub() })
@@ -168,12 +187,11 @@ export function createEngine({ post, store, log = console }) {
       if (m.name === 'time-pos') { if (v != null) { S.player.pos = v; posAt = Date.now(); if (posAt - lastPosPub > 1000) { lastPosPub = posAt; pub() } } return }
       if (m.name === 'duration') S.player.dur = v || S.player.dur
       else if (m.name === 'pause') { S.player.paused = !!v; v ? stopVideo() : restartVideo() }
-      else if (m.name === 'media-title') { if (v && !/^watch\?v=/.test(v)) S.player.title = v }
       else if (m.name === 'volume') S.player.vol = Math.round(v || 0)
       else if (m.name === 'paused-for-cache') S.player.loading = !!v
       pub()
     } else if (m.event === 'file-loaded') {
-      S.player.loading = false; S.player.error = null; pub()
+      S.player.loading = false; S.player.error = null; loaded = true; fails = 0; pub()
       if (resumeAt > 1) cmd(['seek', resumeAt, 'absolute']).catch(() => {})
       resumeAt = 0
       restartVideo()
@@ -189,11 +207,11 @@ export function createEngine({ post, store, log = console }) {
       if (cur && tries < 2) {
         tries++
         S.player.loading = true; S.player.error = null; pub()
-        setTimeout(() => { if (S.queue[S.qi] === cur) load(S.qi, { resume: Math.max(0, pos - 1) }).catch(() => {}) }, 700)
+        setTimeout(() => { if (S.queue[S.qi] === cur) load(S.qi, { resume: Math.max(0, pos - 1), auto: true }).catch(() => {}) }, 700)
         return
       }
-      S.player.error = 'YouTube would not play “' + ((cur || {}).title || 'this track') + '”, skipping'; S.player.loading = false; pub()
-      setTimeout(() => { if (S.queue[S.qi] === cur) next(true).catch(() => {}) }, 1500)
+      loaded = false
+      giveUp(cur, Object.assign(new Error('YouTube would not play “' + ((cur || {}).title || 'this track') + '”'), { kind: 'stream' }))
     }
   }
   const clock = () => S.player.pos + (S.player.paused || S.player.loading ? 0 : (Date.now() - posAt) / 1000)
@@ -261,19 +279,46 @@ export function createEngine({ post, store, log = console }) {
     await load(start)
     return {}
   }
-  let tries = 0, resumeAt = 0                   // stream retries for the current track; where to pick up after one
-  async function load(i, { resume } = {}) {
+  let tries = 0, resumeAt = 0, fails = 0, loadSeq = 0, loaded = false
+  // tries: stream retries for this track; resumeAt: where to pick up after one;
+  // fails: songs in a row that would not start (so a block never turns into a skip-spree)
+  async function load(i, { resume, auto } = {}) {
     if (i < 0 || i >= S.queue.length) return
     if (resume == null) tries = 0
+    if (!auto) fails = 0
     resumeAt = resume || 0
+    const my = ++loadSeq
     S.qi = i
     const t = S.queue[i]
-    Object.assign(S.player, { title: t.title, channel: t.channel || null, pos: resumeAt, dur: t.duration || 0, loading: true, error: null }); posAt = Date.now()
+    loaded = false
+    Object.assign(S.player, { title: t.title, channel: t.channel || null, pos: resumeAt, dur: t.duration || 0, loading: true, paused: false, error: null }); posAt = Date.now()
     stopVideo(); pub()
+    let src = t.url
+    try { src = (await resolve(t, { fresh: resume != null })).audio }
+    catch (e) {
+      if (my !== loadSeq) return
+      if (e.kind !== 'unsupported') { giveUp(t, e); return }                  // anything yt-dlp cannot read, mpv may still open itself
+    }
+    if (my !== loadSeq) return
     await startMpv()
-    await cmd(['loadfile', t.url, 'replace'])
+    await cmd(['loadfile', src, 'replace'])
     await cmd(['set_property', 'pause', false])
     if (resume == null) showArt(t)
+  }
+  // a song that would not start. Retrying a bot check only adds to it, so: say why, try the next
+  // song, and stop after a couple in a row instead of racing through the whole playlist.
+  function giveUp(t, e) {
+    fails++
+    S.player.loading = false
+    const bot = e.kind === 'bot', limit = bot ? 2 : 3
+    log.info('could not start', e.kind || 'other', e.message, 'fails', fails)
+    if (fails >= limit) {
+      S.player.paused = true
+      S.player.error = bot ? 'YouTube keeps asking this computer to prove it is not a bot, so Tape stopped. Wait a while and press play again' : e.message + ' (stopped after ' + fails + ' in a row)'
+      pub(); return
+    }
+    S.player.error = e.message + ', trying the next one'; pub()
+    setTimeout(() => { if (S.queue[S.qi] === t) next(true).catch(() => {}) }, 1500)
   }
   async function next(auto = false) {
     if (S.qi < 0) return {}
@@ -282,11 +327,12 @@ export function createEngine({ post, store, log = console }) {
       if (!S.repeat) { if (auto) { S.player.paused = true; stopVideo(); pub() } return { message: auto ? '' : 'end of the tape. Turn on loop to go round again' } }
       i = 0
     }
-    await load(i); return {}
+    await load(i, { auto }); return {}
   }
   async function prev() { if (S.qi < 0) return {}; if (clock() > 4 || S.qi === 0) { await seek({ t: 0 }); return {} } await load(S.qi - 1); return {} }
   async function toggle() {
-    if (!mpv || S.qi < 0) {
+    if (S.player.loading) return {}
+    if (!mpv || S.qi < 0 || !loaded) {
       if (S.queue.length) { await load(Math.max(0, S.qi)); return {} }
       const t = S.tapes.find((x) => x.tracks.length); if (t) return play({ id: t.id }); return { message: 'nothing to play yet. Paste a YouTube link first' }
     }
@@ -310,9 +356,9 @@ export function createEngine({ post, store, log = console }) {
   // ffmpeg decodes from slightly ahead of the music; frames wait in a small queue and go out when
   // the audio clock reaches them, batched (Orca allows 200 posts per 10 s), so the picture never
   // runs behind and never needs a restart just because the stream took a second to open.
-  let ff = null, ffBase = 0, ffN = 0, ffAt = 0, lead = 1.5, vq = [], tick = null, art = null, shown = null, seq = 0, starting = false
+  let ff = null, ffBase = 0, ffN = 0, ffAt = 0, lead = 1.5, vq = [], tick = null, art = null, shown = null, seq = 0, starting = false, warned = null
   const MW = 256, MH = 144                                                     // what ffmpeg decodes; every look is cut from this
-  const vurls = new Map()
+  const streams = new Map()
   const MODES = ['video', 'ascii', 'dots']
   const grid = () => (S.view.mode === 'video' ? [1, 1] : [SX, SY])           // source pixels per cell
   function convert(rgb) {
@@ -325,14 +371,26 @@ export function createEngine({ post, store, log = console }) {
   const pack = (f) => ({ chars: f.chars, colors: Buffer.from(f.colors).toString('base64') })
   const scaleTo = `scale=${MW}:${MH}:force_original_aspect_ratio=increase:flags=area,crop=${MW}:${MH}`
 
-  async function videoUrl(t) {
-    const hit = vurls.get(t.url)
-    if (hit && Date.now() - hit.at < 3600e3) return hit.url
-    const out = await run('yt-dlp', ['-g', '--no-warnings', '-f', 'bv*[height<=360][vcodec!*=av01]/bv*[height<=480]/b[height<=480]/b', '--', t.url], { timeout: 60000 })
-    const url = out.split('\n').find(isUrl)
-    if (!url) throw new Error('no video stream')
-    vurls.set(t.url, { url, at: Date.now() })
-    return url
+  // One yt-dlp call per song returns the audio link and the video link together (half the
+  // requests YouTube sees), and the exact reason when it refuses. Links last about an hour.
+  const VIDEO_SEL = 'bv*[height<=360][vcodec!*=av01]/bv*[height<=480]/b[height<=480]/b'
+  const inflight = new Map()
+  async function resolve(t, { fresh = false } = {}) {
+    if (fresh) streams.delete(t.url)
+    const hit = streams.get(t.url)
+    if (hit && Date.now() - hit.at < 3600e3) return hit
+    if (inflight.has(t.url)) return inflight.get(t.url)
+    const job = (async () => {
+      await probe
+      const out = await run('yt-dlp', ['-g', '--no-warnings', '--no-playlist', ...jsArgs, '-f', 'bestaudio/best,' + VIDEO_SEL, '--', t.url], { timeout: 60000 })
+      const urls = out.split('\n').map((x) => x.trim()).filter(isUrl)
+      if (!urls.length) throw Object.assign(new Error('no stream found for that link'), { kind: 'other' })
+      const r = { audio: urls[0], video: urls[1] || null, at: Date.now() }
+      streams.set(t.url, r)
+      return r
+    })().finally(() => inflight.delete(t.url))
+    inflight.set(t.url, job)
+    return job
   }
   function stopVideo() { seq++; starting = false; if (ff) { try { ff.kill('SIGKILL') } catch (e) {} ff = null } vq = []; clearInterval(tick); tick = null }
 
@@ -343,7 +401,8 @@ export function createEngine({ post, store, log = console }) {
     const my = seq
     let url
     starting = true
-    try { url = await videoUrl(t) } catch (e) { log.warn('video', e.message); return }      // audio-only: the cover stays up
+    try { url = (await resolve(t)).video; if (!url) return }
+    catch (e) { if (warned !== t) { warned = t; log.warn('video', e.message) } return }       // audio-only: the cover stays up
     finally { if (my === seq) starting = false }
     if (my !== seq) return
     const start = clock() + lead, size = MW * MH * 3
@@ -353,7 +412,7 @@ export function createEngine({ post, store, log = console }) {
     p.stderr.on('data', (d) => { if (errText.length < 800) errText += d })
     p.on('error', (e) => log.warn('video', e.code === 'ENOENT' ? 'ffmpeg is not installed' : e.message))
     p.on('close', (code) => {
-      if (code && ff === p) { log.warn('video stopped', code, errText.trim().slice(0, 300)); vurls.delete(t.url) }   // a refused link: fetch a fresh one next time
+      if (code && ff === p) { log.warn('video stopped', code, errText.trim().slice(0, 300)); streams.delete(t.url) }   // a refused link: fetch a fresh one next time
     })
     ff = p; ffBase = start; ffN = 0; ffAt = Date.now()
     let acc = Buffer.alloc(0)
